@@ -6,13 +6,16 @@ What is simulated (and what isn't):
 - Cellular: search -> attach (LTE-M) with a signal level; coverage can be cut (tunnel). No real radio.
 - GNSS: cold-start time to first fix, satellites, HDOP. Position comes from a drive route around Nairobi.
 - Firmware behaviour: record a ping every few seconds while moving, slower when parked; keep pings in a
-  buffer; upload in batches while attached; keep buffering (never drop) while out of coverage.
+  buffer; upload in batches while attached; keep buffering (never drop) while out of coverage; back off
+  between failed uploads.
 - Power: 600 mAh LiPo with rough average currents; USB charging; brown-out below 3.3 V.
 
 Pings use the fleet-stream ping v1 format (internal/ping/testdata/ping_v1.json): event_id is created once,
 at recording time, and reused on every retry.
 """
-import math, random, threading, time, uuid, datetime, collections
+import math, random, re, threading, time, uuid, datetime, collections
+
+VEHICLE_ID = re.compile(r'[A-Za-z0-9._-]{1,64}')   # what fleet-stream's ingest accepts
 
 # ---------------------------------------------------------------- route (approximate, for the demo)
 ROUTE = [  # lat, lon
@@ -95,14 +98,32 @@ class EUICC:
 STATES = ['OFF', 'BOOT', 'SIM_INIT', 'PROFILE_DOWNLOAD', 'NET_SEARCH', 'ATTACHED', 'NO_SERVICE', 'BROWNOUT']
 
 
+class Retry(Exception):
+    """Raised by a sink when a batch wasn't delivered: send it again later, not before `after` seconds."""
+    def __init__(self, reason, after=None):
+        super().__init__(reason)
+        self.after = after
+
+
+class Rejected(Exception):
+    """Raised by a sink when the server will never accept some pings, so they're dropped instead of resent.
+    event_ids None means the whole batch."""
+    def __init__(self, reason, event_ids=None):
+        super().__init__(reason)
+        self.event_ids = event_ids
+
+
 class Tracker:
     BOOT_S, SIM_S, DOWNLOAD_S, SEARCH_S, TTFF_S = 2.5, 1.5, 8.0, 5.0, 22.0
     PING_MOVING_S, PING_PARKED_S, UPLOAD_EVERY_S, BATCH_MAX = 5.0, 30.0, 15.0, 500
+    BACKOFF_MIN_S, BACKOFF_MAX_S = 2.0, 60.0
     CAPACITY_MAH = 600.0
 
     def __init__(self, vehicle_id='trk-0001', sink=None, dead_zone=True):
+        if not VEHICLE_ID.fullmatch(vehicle_id):
+            raise ValueError(f"vehicle id must be 1-64 letters, digits, '-', '_' or '.', got {vehicle_id!r}")
         self.vehicle_id = vehicle_id
-        self.sink = sink                      # callable(batch) -> bool (True = acknowledged)
+        self.sink = sink                      # callable(batch) -> True once acknowledged; False or Retry: resend later; Rejected: drop
         self.dead_zone = dead_zone
         self.lock = threading.RLock()
         self.vehicle = Vehicle()
@@ -113,8 +134,9 @@ class Tracker:
         self.gnss_on_since, self.fix, self.sats, self.hdop = None, False, 0, 99.0
         self.rsrp = None
         self.buffer = collections.deque()
-        self.sent = self.acked = self.recorded = 0
+        self.sent = self.acked = self.recorded = self.rejected = self.failed = 0
         self.last_ping = self.last_upload = 0.0
+        self.backoff, self.retry_at = 0.0, 0.0
         self.uplinking_until = 0.0
         self.events = collections.deque(maxlen=60)
         self.track = collections.deque(maxlen=400)   # (lat, lon, delivered?)
@@ -189,6 +211,11 @@ class Tracker:
 
     # ---------------------------------------------------------- main tick
     def tick(self, dt):
+        if self.advance(dt):
+            self.upload()
+
+    def advance(self, dt):
+        """Run the firmware for dt seconds. Returns True when a batch is due for upload."""
         with self.lock:
             now = time.monotonic()
             self.vehicle.step(dt, now)
@@ -201,7 +228,7 @@ class Tracker:
                 self.powered = False; self.gnss_on_since = None; self.fix = False; self.rsrp = None
                 self.goto('BROWNOUT', 'Brown-out: VBAT below 3.3 V, modem off')
             if not self.powered:
-                return
+                return False
             age = now - self.state_since
             s = self.state
             if s in ('OFF', 'BROWNOUT'):
@@ -243,10 +270,12 @@ class Tracker:
             if self.fix and now - self.last_ping >= interval:
                 self.last_ping = now
                 self.record()
-            # upload
-            if self.state == 'ATTACHED' and self.buffer and (now - self.last_upload >= self.UPLOAD_EVERY_S or len(self.buffer) >= 50):
+            # upload, unless backing off after a failure
+            due = (self.state == 'ATTACHED' and len(self.buffer) > 0 and now >= self.retry_at
+                   and (now - self.last_upload >= self.UPLOAD_EVERY_S or len(self.buffer) >= 50))
+            if due:
                 self.last_upload = now
-                self.upload()
+            return due
 
     def record(self):
         lat, lon = self.vehicle.pos
@@ -259,28 +288,49 @@ class Tracker:
             'lat': round(lat + random.uniform(-jitter, jitter), 6),
             'lon': round(lon + random.uniform(-jitter, jitter), 6),
             'speed_kph': round(self.vehicle.speed, 1),
-            'heading': round(self.vehicle.heading, 1),
+            'heading': round(self.vehicle.heading, 1) % 360,   # 359.96 rounds to 360.0, which isn't a heading
         }
         self.buffer.append(ping)
         self.recorded += 1
         self.track.append([ping['lat'], ping['lon'], False, ping['event_id']])   # lat, lon, delivered, id
 
     def upload(self):
-        batch = list(self.buffer)[: self.BATCH_MAX]
-        self.uplinking_until = time.monotonic() + 1.2
-        self.sent += len(batch)
-        ok = self.sink(batch) if self.sink else True
-        if ok:
-            for _ in batch:
-                self.buffer.popleft()
-            self.acked += len(batch)
-            ids = {p['event_id'] for p in batch}
-            for pt in self.track:
-                if pt[3] in ids:
-                    pt[2] = True
-            self.log('Uplink: %d pings acknowledged%s' % (len(batch), ' (backlog flushed)' if len(batch) > 3 else ''))
-        else:
-            self.log('Uplink failed: will retry the same %d pings (same event_ids)' % len(batch))
+        """Send the oldest buffered pings. The sink runs outside the lock because it may wait on the network,
+        and the viewer must keep reading state. Only the tick thread adds pings, so the batch stays at the
+        front of the buffer."""
+        with self.lock:
+            batch = list(self.buffer)[: self.BATCH_MAX]
+            self.uplinking_until = time.monotonic() + 1.2
+            self.sent += len(batch)
+        ok, after, drop, why = False, None, None, 'not acknowledged'
+        try:
+            ok = self.sink(batch) if self.sink else True
+        except Rejected as e:
+            drop, why = e.event_ids or {p['event_id'] for p in batch}, e
+        except Exception as e:   # Retry, or a sink bug: either way the pings stay buffered and are resent
+            after, why = getattr(e, 'after', None), e
+        with self.lock:
+            if ok:
+                for _ in batch:
+                    self.buffer.popleft()
+                self.acked += len(batch)
+                self.backoff = 0.0
+                ids = {p['event_id'] for p in batch}
+                for pt in self.track:
+                    if pt[3] in ids:
+                        pt[2] = True
+                self.log('Uplink: %d pings acknowledged%s' % (len(batch), ' (backlog flushed)' if len(batch) > 3 else ''))
+            elif drop:
+                held = len(self.buffer)
+                self.buffer = collections.deque(p for p in self.buffer if p['event_id'] not in drop)
+                self.rejected += held - len(self.buffer)
+                self.log('Uplink refused %d pings for good (%s): dropped' % (held - len(self.buffer), why))
+            else:
+                self.failed += 1
+                self.backoff = min(self.BACKOFF_MAX_S, max(self.BACKOFF_MIN_S, self.backoff * 2))
+                wait = max(self.backoff, after or 0.0)
+                self.retry_at = time.monotonic() + wait
+                self.log('Uplink failed (%s): retrying the same %d pings in %.0f s' % (why, len(batch), wait))
 
     def snapshot(self):
         with self.lock:
@@ -303,7 +353,9 @@ class Tracker:
                 'gnss': {'on': self.gnss_on_since is not None, 'fix': self.fix, 'sats': self.sats, 'hdop': self.hdop},
                 'position': {'lat': round(lat, 6), 'lon': round(lon, 6), 'speed_kph': round(self.vehicle.speed, 1),
                              'heading': round(self.vehicle.heading, 1)},
-                'uplink': {'buffered': len(self.buffer), 'recorded': self.recorded, 'sent': self.sent, 'acked': self.acked},
+                'uplink': {'to': str(self.sink) if self.sink else 'nowhere', 'buffered': len(self.buffer),
+                           'recorded': self.recorded, 'sent': self.sent, 'acked': self.acked,
+                           'rejected': self.rejected, 'failed': self.failed},
                 'leds': {'net': net_led, 'chg': self.usb and soc < 0.995},
                 'route': ROUTE, 'track': [t[:3] for t in list(self.track)[-200:]],
                 'last_ping': self.buffer[-1] if self.buffer else None,

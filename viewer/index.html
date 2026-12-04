@@ -41,7 +41,7 @@
 <div id="app">
   <aside>
     <h1>fleet-stream tracker <span class="mono" id="vid"></span></h1>
-    <div class="sub">Virtual device running the tracker firmware logic. Not connected to fleet-stream: uplinks go to <span class="mono">device/outbox/uplink.ndjson</span>.</div>
+    <div class="sub">Virtual device running the tracker firmware logic. Uplinks go to <span class="mono" id="dest">-</span>.</div>
     <div class="row"><span>State</span><span id="state" class="state">-</span></div>
 
     <h2>Controls</h2>
@@ -76,6 +76,7 @@
 
     <h2>Uplink</h2>
     <div class="row"><span>Recorded / acknowledged</span><span class="mono" id="counts">-</span></div>
+    <div class="row"><span>Refused / failed uploads</span><span class="mono" id="fails">-</span></div>
     <div class="row"><span>Buffered on device</span><span class="mono" id="buf">-</span></div>
     <h2>Last recorded ping (fleet-stream ping v1)</h2>
     <div id="ping" class="mono">-</div>
@@ -248,7 +249,9 @@ function render() {
   text('bat', `${S.battery.percent.toFixed(1)} %  ${S.battery.voltage.toFixed(2)} V${S.battery.charging ? '  charging' : ''}`);
   $('batbar').style.width = S.battery.percent + '%'; $('batbar').style.background = S.battery.percent < 15 ? 'var(--bad)' : 'var(--ok)';
   text('ma', S.battery.current_ma + ' mA');
+  text('dest', S.uplink.to);
   text('counts', `${S.uplink.recorded} / ${S.uplink.acked}`);
+  text('fails', `${S.uplink.rejected} pings / ${S.uplink.failed}`);
   text('buf', S.uplink.buffered + (S.uplink.buffered ? ' (waiting for network)' : ''));
   text('ping', S.last_ping ? JSON.stringify(S.last_ping, null, 1) : '-');
   const ul = $('events'); ul.replaceChildren(...S.events.map(e => { const li = document.createElement('li'); const t = document.createElement('time'); t.textContent = e.t; li.append(t, e.msg); return li; }));

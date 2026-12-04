@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, preprod, develop]
+  push:
+    branches: [main, preprod, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  branch-policy:
+    name: Branch policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the source branch may merge into the target
+        env:
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          BY_OWNER: ${{ github.event.pull_request.user.login == github.repository_owner }}
+        run: |
+          # develop <- anyone. Only the code owner (the repository owner) opens the rest:
+          # main <- preprod or hotfix/*; preprod <- develop, or main after a hotfix.
+          case "$BASE:$HEAD" in
+            develop:*) exit 0 ;;
+            main:preprod | main:hotfix/* | preprod:develop | preprod:main) [ "$BY_OWNER" = true ] && exit 0 ;;
+          esac
+          echo "::error::$HEAD can't merge into $BASE. Flow: branch -> develop -> preprod -> main; only hotfix/* may go straight to main, and only the code owner opens pull requests into preprod and main."
+          exit 1
+
+  # Both jobs check out fleet-stream (main: the released contract) next to this repo, where the contract
+  # test and scripts/e2e.sh look for it.
+  python:
+    name: Python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: fleet-tracker
+      - uses: actions/checkout@v7
+        with:
+          repository: Jason-Omondi/fleet-stream
+          ref: main
+          path: fleet-stream
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Test
+        working-directory: fleet-tracker
+        run: python -m unittest discover -s device -v
+
+  e2e:
+    name: End to end
+    needs: python
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: fleet-tracker
+      - uses: actions/checkout@v7
+        with:
+          repository: Jason-Omondi/fleet-stream
+          ref: main
+          path: fleet-stream
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: fleet-stream/go.mod
+          cache-dependency-path: fleet-stream/go.sum
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+      - name: Start fleet-stream
+        working-directory: fleet-stream
+        run: |
+          cp .env.example .env
+          docker compose up -d --wait
+      - name: Tracker over HTTP, ingest outage, verify
+        working-directory: fleet-tracker
+        run: bash scripts/e2e.sh
+        env:
+          PYTHON: python
+      - name: Logs
+        if: failure()
+        run: |
+          docker compose -f fleet-stream/docker-compose.yml logs --tail 100
+          tail -n 100 fleet-tracker/tmp/e2e/*.log || true
