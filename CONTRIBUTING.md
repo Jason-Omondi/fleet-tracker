@@ -9,10 +9,17 @@
 | `main` | Released code. | the code owner only: `preprod`, or `hotfix/*` for urgent fixes |
 
 Pull requests into `preprod` or `main` from anyone else are closed automatically. Nobody pushes to any
-branch of this repository directly. A pull request merges only when CI passes (Branch policy,
-Python, End to end) and the code owner has approved it. Reviews are requested from the code owner
-automatically. After a `hotfix/*` merges into `main`, bring it back with pull requests from `main` into
-`preprod` and `develop`.
+branch of this repository directly. A pull request merges only when CI passes (Branch policy, Python,
+End to end, Coverage, Dependency review and CodeQL) and the code owner has approved it. Reviews are
+requested from the code owner automatically. After a `hotfix/*` merges into `main`, bring it back with
+pull requests from `main` into `preprod` and `develop`.
+
+## Test coverage
+
+The lines a pull request adds to `device/` must be at least 80% covered by tests (the viewer and the
+hardware and case generators have no unit tests). The Coverage check's summary lists each changed file:
+☀️ 90% or more, 👍 80–89%, 👎 below 80%. To check before pushing, run the commands at the top of
+[scripts/new_code_coverage.py](scripts/new_code_coverage.py).
 
 ## Making a change
 

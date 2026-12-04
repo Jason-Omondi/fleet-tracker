@@ -12,6 +12,7 @@ Endpoints (127.0.0.1 only):
   GET  /api/state         current device state as JSON
   GET  /api/events        the same state as a Server-Sent Events stream, 5 per second
   POST /api/control       {"action": "power" | "usb" | "coverage" | "esim" | "drain" | "deadzone"}
+Any other GET is one of the viewer's own files (viewer/), or 404. Nothing else on disk is served.
 """
 import json, os, sys, threading, time, argparse, mimetypes
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -29,7 +30,21 @@ mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
 
 
+def viewer_files():
+    """URL path -> file, for everything the viewer loads. Only these are served, so no file path is ever
+    built from a request (that let /C:dir/file escape the viewer folder on Windows)."""
+    files = {f'/models/{name}': path for name, path in MODELS.items()}
+    for folder, _, names in os.walk(VIEWER):
+        for name in names:
+            path = os.path.join(folder, name)
+            files.setdefault('/' + os.path.relpath(path, VIEWER).replace(os.sep, '/'), path)
+    files['/'] = files['/index.html']
+    return files
+
+
 def make_handler(tracker):
+    files = viewer_files()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = 'fleet-tracker-sim'
 
@@ -46,9 +61,10 @@ def make_handler(tracker):
             self.wfile.write(body)
 
         def send_file(self, path):
-            if not os.path.isfile(path):
+            if not path or not os.path.isfile(path):
                 return self.send_json({'error': 'not found'}, 404)
-            data = open(path, 'rb').read()
+            with open(path, 'rb') as f:
+                data = f.read()
             self.send_response(200)
             self.send_header('Content-Type', mimetypes.guess_type(path)[0] or 'application/octet-stream')
             self.send_header('Content-Length', str(len(data)))
@@ -57,10 +73,6 @@ def make_handler(tracker):
 
         def do_GET(self):
             path = self.path.split('?')[0]
-            if path in ('/', '/index.html'):
-                return self.send_file(os.path.join(VIEWER, 'index.html'))
-            if path.startswith('/models/'):
-                return self.send_file(MODELS.get(path[len('/models/'):], ''))
             if path == '/api/state':
                 return self.send_json(tracker.snapshot())
             if path == '/api/events':
@@ -75,10 +87,7 @@ def make_handler(tracker):
                         time.sleep(0.2)
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     return
-            name = os.path.normpath(path.lstrip('/'))
-            if name.startswith('..') or os.path.isabs(name):
-                return self.send_json({'error': 'not found'}, 404)
-            return self.send_file(os.path.join(VIEWER, name))
+            return self.send_file(files.get(path))
 
         def do_POST(self):
             if self.path != '/api/control':
