@@ -1,6 +1,7 @@
 ﻿.venv/
 __pycache__/
 *.pyc
+.coverage
 hardware/tools/local-paths.ps1
 hardware/*-backups/
 hardware/fp-info-cache
