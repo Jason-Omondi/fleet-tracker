@@ -21,7 +21,7 @@ A GPS tracker for vehicles, designed end to end and runnable on a PC:
 
 ## Why
 
-It's the device side of fleet-stream (a separate project, not public yet), a real-time fleet-tracking pipeline:
+It's the device side of [fleet-stream](https://github.com/Jason-Omondi/fleet-stream), a real-time fleet-tracking pipeline:
 simulator → ingest API → Redpanda → TimescaleDB / Redis → live map. The pipeline's simulator only produces
 JSON. This repo shows where those pings would really come from, and the behaviour the pipeline has to
 survive:
@@ -31,7 +31,7 @@ survive:
 - devices that go silent because the battery browned out or the eSIM profile was disabled.
 
 The pings use fleet-stream's ping v1 format, and a contract test checks them against fleet-stream's golden
-file. The virtual device isn't connected to fleet-stream yet: uploads go to a local file.
+file. The virtual device uploads to fleet-stream's ingest API, or to a local file when run on its own.
 
 ## How it works
 
@@ -65,7 +65,7 @@ firmware's states:
 | PROFILE_DOWNLOAD | No operator profile yet: requests one, the way an IoT eSIM does under GSMA SGP.32 | short blink every 2 s |
 | NET_SEARCH | Profile enabled, searching for LTE-M | short blink every 2 s |
 | ATTACHED | Registered; a ping every 5 s while moving (30 s when parked), uploaded in batches | short blink every 3 s |
-| uplink | Sends the buffered batch; on failure, retries the same pings with the same `event_id`s | fast flicker |
+| uplink | Sends the buffered batch; on failure, backs off and retries the same pings with the same `event_id`s | fast flicker |
 | NO_SERVICE | Tunnel or disabled profile: keeps recording and buffering, nothing is dropped | short blink every 2 s |
 | BROWNOUT | Battery below 3.3 V: modem off | off |
 
@@ -112,11 +112,36 @@ You can open the viewer in a particular state:
 - `http://127.0.0.1:8765/?explode=0.8&lid=0.15` opens the case and makes the lid see-through.
 - `http://127.0.0.1:8765/?esim=1` flies to the eSIM.
 
-Tests:
+### Sending pings to fleet-stream
+
+Start fleet-stream (its Docker stack plus `ingest` and `consumer`, see its README), then:
 
 ```
-py -m unittest discover -s device
+py device\server.py --vehicle-id KMGY-680B --autostart --ingest-url http://127.0.0.1:8080/pings
 ```
+
+The device posts each batch to `POST /pings` and forgets the pings only after a 200, which ingest sends once
+the batch is in its event log. When an upload fails:
+
+| Response | What the device does |
+|---|---|
+| No connection, timeout, 429, 5xx | Keeps the pings and resends the same batch, waiting 2 s, then 4 s, up to 60 s between tries (longer if the server sends `Retry-After`) |
+| 400 listing invalid pings | Drops those pings, since they can never be accepted, and resends the rest |
+| Any other 400, 413, 415 | Drops the batch |
+
+Add `--ack-log acks.txt` to record every acknowledged `event_id`, then check them all reached the database
+with fleet-stream's `scripts\verify.ps1 -AckLog <path>`.
+
+### Tests
+
+```
+py -m unittest discover -s device     # unit tests, plus the contract test when fleet-stream is next to this repo
+scripts/e2e.sh                        # bash, with fleet-stream's Docker stack running (Windows: PYTHON=py)
+```
+
+The end-to-end check runs fleet-stream's ingest and consumer, drives the tracker over HTTP, stops ingest for
+30 s so uploads fail and are retried, then checks that every acknowledged ping was stored exactly once. CI
+runs both on every pull request.
 
 ### Rebuilding the design
 
@@ -140,6 +165,11 @@ py hardware\tools\make_media.py <kicad>\bin\kicad-cli.exe
 
 The schematic is in `hardware/fleet-tracker.kicad_sch`, with a vector copy in
 [`hardware/renders/fleet-tracker.svg`](hardware/renders/fleet-tracker.svg).
+
+## Contributing
+
+Pull requests go to `develop` and need passing CI and a code-owner review. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

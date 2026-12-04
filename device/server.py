@@ -1,10 +1,10 @@
 """Run the virtual tracker and serve the 3D viewer.
 
     py device\\server.py            then open http://127.0.0.1:8765
+    py device\\server.py --vehicle-id KMGY-680B --autostart --ingest-url http://127.0.0.1:8080/pings
 
-Not connected to fleet-stream: "uplinked" batches are appended to device/outbox/uplink.ndjson, one JSON array
-per line, exactly as they would be POSTed to fleet-stream's ingest API (POST /pings, JSON array of ping v1).
-Connecting later means replacing FileUplink with an HTTP client that retries a batch unchanged on failure.
+By default "uplinked" batches are appended to device/outbox/uplink.ndjson, one JSON array per line, exactly as
+fleet-stream's ingest API takes them (POST /pings). With --ingest-url they're posted there (device/uplink.py).
 
 Endpoints (127.0.0.1 only):
   GET  /                  the viewer (viewer/index.html)
@@ -18,6 +18,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from firmware import Tracker
+from uplink import FileUplink, HttpUplink
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VIEWER = os.path.join(ROOT, 'viewer')
@@ -26,18 +27,6 @@ MODELS = {'board.glb': os.path.join(VIEWER, 'models', 'board.glb'),
 OUTBOX = os.path.join(ROOT, 'device', 'outbox')
 mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
-
-
-class FileUplink:
-    """Stand-in for the network: every batch is 'acknowledged' and written to a file."""
-    def __init__(self, path):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        self.path = path
-
-    def __call__(self, batch):
-        with open(self.path, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(batch, separators=(',', ':')) + '\n')
-        return True
 
 
 def make_handler(tracker):
@@ -111,9 +100,17 @@ def main():
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--vehicle-id', default='trk-0001')
     ap.add_argument('--autostart', action='store_true', help='press the power key at start')
+    ap.add_argument('--ingest-url', help="post batches to fleet-stream's ingest API, e.g. http://127.0.0.1:8080/pings")
+    ap.add_argument('--ack-log', help='with --ingest-url: append each acknowledged event_id to this file')
     args = ap.parse_args()
+    if args.ack_log and not args.ingest_url:
+        ap.error('--ack-log needs --ingest-url')
 
-    tracker = Tracker(args.vehicle_id, sink=FileUplink(os.path.join(OUTBOX, 'uplink.ndjson')))
+    sink = HttpUplink(args.ingest_url, args.ack_log) if args.ingest_url else FileUplink(os.path.join(OUTBOX, 'uplink.ndjson'))
+    try:
+        tracker = Tracker(args.vehicle_id, sink=sink)
+    except ValueError as e:
+        ap.error(str(e))
     if args.autostart:
         tracker.control('power')
 
@@ -128,7 +125,7 @@ def main():
 
     srv = ThreadingHTTPServer(('127.0.0.1', args.port), make_handler(tracker))
     srv.daemon_threads = True
-    print(f'virtual tracker {args.vehicle_id}: http://127.0.0.1:{args.port}   (uplink -> {OUTBOX}\\uplink.ndjson)', flush=True)
+    print(f'virtual tracker {args.vehicle_id}: http://127.0.0.1:{args.port}   (uplink -> {sink})', flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

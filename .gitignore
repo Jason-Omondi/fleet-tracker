@@ -7,6 +7,7 @@ hardware/fp-info-cache
 hardware/*.kicad_prl
 hardware/renders/*.rpt
 device/outbox/
+/tmp/
 viewer/screenshot_check.png
 enclosure/out/*.step
 hardware/~*.lck
