@@ -4,18 +4,19 @@
 
 | Branch | Purpose | Accepts pull requests from |
 |---|---|---|
-| `develop` | Integration branch. Open pull requests here. | any branch |
-| `preprod` | Release candidate. | `develop`, or `main` to bring a hotfix back |
-| `main` | Released code. | `preprod`, or `hotfix/*` for urgent fixes |
+| `develop` | Integration branch. Open pull requests here. | anyone, from any branch |
+| `preprod` | Release candidate. | the code owner only: `develop`, or `main` to bring a hotfix back |
+| `main` | Released code. | the code owner only: `preprod`, or `hotfix/*` for urgent fixes |
 
-Nobody pushes to these branches directly. A pull request merges only when CI passes (Branch policy,
+Pull requests into `preprod` or `main` from anyone else are closed automatically. Nobody pushes to any
+branch of this repository directly. A pull request merges only when CI passes (Branch policy,
 Python, End to end) and the code owner has approved it. Reviews are requested from the code owner
 automatically. After a `hotfix/*` merges into `main`, bring it back with pull requests from `main` into
 `preprod` and `develop`.
 
 ## Making a change
 
-1. Fork the repository (or branch from `develop` if you have access), and name the branch after the change:
+1. Fork the repository and create a branch named after the change:
    `fix/uplink-timeout`, `feat/sms-fallback`.
 2. Clone [fleet-stream](https://github.com/Jason-Omondi/fleet-stream) next to this repository. The contract
    test reads its golden ping, and the end-to-end check runs its services.
