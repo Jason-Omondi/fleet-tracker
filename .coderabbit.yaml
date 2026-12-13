@@ -1,0 +1,113 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit review settings: https://docs.coderabbit.ai/reference/configuration
+# Pull requests from forks are reviewed with this file as it is on their base branch, so they can't change it.
+language: en-GB
+tone_instructions: Be brief and specific. Say why a change matters, not only what to change.
+
+reviews:
+  # Every review thread must be resolved before merging, so nitpicks would cost more than they're worth.
+  profile: chill
+  # The code owner approves; CodeRabbit only comments.
+  auto_approvals:
+    enabled: false
+  # Leave the author's description (the pull request template) as written.
+  high_level_summary_in_walkthrough: true
+  suggested_reviewers: false # CODEOWNERS already requests the code owner
+  in_progress_fortune: false
+  poem: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    # main, the default branch, is always reviewed; contributions arrive in develop.
+    base_branches: ["^develop$"]
+    # Promotions carry code that was already reviewed in develop.
+    ignore_title_keywords: ["chore: promote"]
+
+  # Third-party and generated files: review the generators in hardware/tools and enclosure instead.
+  path_filters:
+    - "!viewer/vendor/**"
+    - "!viewer/models/**"
+    - "!enclosure/out/**"
+    - "!hardware/*.kicad_*"
+    - "!hardware/lib/**"
+
+  merge_risk_instructions: |
+    Higher risk: the uplink's retry and drop rules, the ping format, the viewer server's file serving, and CI
+    workflows. Lower risk: the hardware and enclosure generators, docs and tests.
+
+  path_instructions:
+    - path: "device/**"
+      instructions: |
+        Standard library only, Python 3.14. firmware.py knows nothing about HTTP: transports live in uplink.py
+        and report through firmware.Retry and firmware.Rejected. Pings must never be lost: only 400, 413 and
+        415 are permanent, everything else is retried with backoff, honouring Retry-After.
+    - path: "device/server.py"
+      instructions: |
+        Binds 127.0.0.1 and serves only the viewer's own files. Flag anything that could serve a path outside
+        them or listen on other interfaces.
+    - path: "hardware/tools/**"
+      instructions: |
+        These generate the KiCad files. Generated outputs should change in the same pull request as the
+        generator, never on their own.
+    - path: "enclosure/*.py"
+      instructions: |
+        This generates the case's STEP, STL and GLB files in enclosure/out. Generated outputs should change in
+        the same pull request as the generator, never on their own.
+    - path: ".github/workflows/**"
+      instructions: |
+        Pin every action to a full commit SHA with a version comment, keep permissions least-privilege
+        (contents: read unless a job needs more), and never use pull_request_target or run fork code with secrets.
+
+  pre_merge_checks:
+    title:
+      mode: warning
+      requirements: |
+        Conventional Commits, as in CONTRIBUTING.md: a lowercase type (feat, fix, docs, refactor, test, ci or
+        chore), an optional scope, a colon, then a short summary in the imperative mood without a full stop.
+    custom_checks:
+      - name: Ping format follows fleet-stream
+        mode: warning
+        uses_linked_issues: false
+        instructions: |
+          Fail if the pull request adds, removes or renames a ping field, or changes a field's type or format,
+          in what device/ builds or sends, unless its description links the fleet-stream pull request that made
+          the same change (fleet-stream owns ping v1). Pass otherwise.
+      - name: Standard library only
+        mode: warning
+        uses_linked_issues: false
+        instructions: |
+          Fail if the pull request makes code under device/ or viewer/ import a third-party package, or adds a
+          requirements file, pyproject dependency or package.json for them. The vendored three.js under
+          viewer/vendor/ is allowed. Pass otherwise.
+
+  # These push commits or branches as CodeRabbit. Fork branches can't take them, and every change here
+  # arrives as a reviewed pull request.
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    autofix:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  tools:
+    # Ruff covers what these find, without the duplicate comments.
+    pylint:
+      enabled: false
+    flake8:
+      enabled: false
+
+chat:
+  art: false
+
+knowledge_base:
+  code_guidelines:
+    filePatterns: ["CONTRIBUTING.md"]
+  linked_repositories:
+    - repository: Jason-Omondi/fleet-stream
+      instructions: |
+        Owns the ping v1 format (internal/ping/testdata/ping_v1.json) and the ingest API this tracker posts to
+        (internal/ingest/, ADR-0003). Check uplink and ping changes against them.
